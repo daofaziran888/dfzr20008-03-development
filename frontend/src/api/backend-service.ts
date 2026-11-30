@@ -59,3 +59,49 @@ export async function loadOverview(): Promise<OverviewResult> {
   if (!response.ok) throw new Error('运营概览读取失败')
   return await response.json()
 }
+
+// ============================================================================
+// 清洁回访：低分评价受理、旧单转入、来源查看、补做、完工、结清、转交
+// ============================================================================
+
+async function postBusiness(path: string, params: Record<string, string | number>): Promise<ActionResult> {
+  const query = new URLSearchParams(
+    Object.entries(params).map(([key, value]) => [key, String(value)]),
+  ).toString()
+  const response = await request(`/api/business/${path}?${query}`, { method: 'POST' })
+  return await response.json()
+}
+
+export function acceptCleanFollow(evalId: number, operator: string): Promise<ActionResult> {
+  return postBusiness('clean-follow/accept-eval', { eval_id: evalId, operator })
+}
+
+export function transferLegacyClean(cleanCode: string, operator: string): Promise<ActionResult> {
+  return postBusiness('clean-follow/transfer-legacy', { clean_code: cleanCode, operator })
+}
+
+export function scheduleRework(followId: number, operator: string): Promise<ActionResult> {
+  return postBusiness(`clean-follow/${followId}/rework`, { operator })
+}
+
+export function completeRework(reworkId: number): Promise<ActionResult> {
+  return postBusiness(`clean-follow/rework/${reworkId}/complete`, {})
+}
+
+export function closeCleanFollow(followId: number, operator: string): Promise<ActionResult> {
+  return postBusiness(`clean-follow/${followId}/close`, { operator })
+}
+
+export function handoverCleanFollow(
+  followId: number,
+  nextOwner: string,
+  note: string,
+): Promise<ActionResult> {
+  return postBusiness(`clean-follow/${followId}/handover`, { next_owner: nextOwner, note })
+}
+
+export async function viewFollowSource(followId: number): Promise<Record<string, unknown>> {
+  const response = await request(`/api/business/clean-follow/${followId}/source`)
+  if (!response.ok) throw new Error('回访来源读取失败')
+  return await response.json()
+}

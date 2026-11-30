@@ -6,14 +6,18 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query
 
 from app.business import (
+    accept_clean_follow_from_eval,
     agency_referral_to_care_plan,
     assign_device_to_elder,
     assign_volunteer,
     check_care_level_escalation,
+    close_clean_follow,
     community_manager_dashboard,
+    complete_rework,
     determine_care_level,
     emergency_rescue_with_notify,
     evaluate_rehab_progress,
+    handover_clean_follow,
     health_manager_dashboard,
     link_health_file_to_elder,
     nurse_dashboard,
@@ -28,8 +32,11 @@ from app.business import (
     schedule_home_visit_from_care_plan,
     schedule_medicine_from_health,
     schedule_rehab_from_care,
+    schedule_rework_from_follow,
+    transfer_legacy_clean_to_follow,
     update_health_from_check,
     verify_medication_adherence,
+    view_follow_source,
     visit_feedback_to_health,
 )
 
@@ -214,6 +221,68 @@ def api_rate_clean(
 ) -> dict[str, Any]:
     """评价居家清洁服务。"""
     return rate_clean_service(evaluator, clean_id, score, feedback)
+
+
+# ----------------------------------------------------------------------------
+# 链 8 扩展：清洁低分评价 → 清洁回访 → 排班补做 → 投诉结清/转交
+# ----------------------------------------------------------------------------
+
+@router.post("/clean-follow/accept-eval")
+def api_accept_clean_follow_from_eval(
+    eval_id: int = Query(description="低分服务评价ID"),
+    operator: str = Query(description="受理操作人（须为该户回访责任人）"),
+) -> dict[str, Any]:
+    """受理居家清洁低分评价，生成清洁回访单。"""
+    return accept_clean_follow_from_eval(eval_id, operator)
+
+
+@router.post("/clean-follow/transfer-legacy")
+def api_transfer_legacy_clean(
+    clean_code: str = Query(description="原清洁单编号"),
+    operator: str = Query(description="操作人（须为该户回访责任人）"),
+) -> dict[str, Any]:
+    """旧低分建议凭原清洁单编号转入回访。"""
+    return transfer_legacy_clean_to_follow(clean_code, operator)
+
+
+@router.get("/clean-follow/{follow_id}/source")
+def api_view_follow_source(follow_id: int) -> dict[str, Any]:
+    """查看回访单原始评价与原清洁单来源。"""
+    return view_follow_source(follow_id)
+
+
+@router.post("/clean-follow/{follow_id}/rework")
+def api_schedule_rework(
+    follow_id: int,
+    operator: str = Query(description="发起人（须为该户回访责任人）"),
+) -> dict[str, Any]:
+    """清洁排班依据回访单核准备做，生成（或复用）补做上门单。"""
+    return schedule_rework_from_follow(follow_id, operator)
+
+
+@router.post("/clean-follow/rework/{rework_id}/complete")
+def api_complete_rework(rework_id: int) -> dict[str, Any]:
+    """补做上门单完工登记。"""
+    return complete_rework(rework_id)
+
+
+@router.post("/clean-follow/{follow_id}/close")
+def api_close_clean_follow(
+    follow_id: int,
+    operator: str = Query(description="结清操作人（须为该户回访责任人）"),
+) -> dict[str, Any]:
+    """结清投诉；存在未结项目时失败并提示转交。"""
+    return close_clean_follow(follow_id, operator)
+
+
+@router.post("/clean-follow/{follow_id}/handover")
+def api_handover_clean_follow(
+    follow_id: int,
+    next_owner: str = Query(description="下一班责任人"),
+    note: str = Query(default="", description="转交备注"),
+) -> dict[str, Any]:
+    """结清失败后转交下一班。"""
+    return handover_clean_follow(follow_id, next_owner, note)
 
 
 # ============================================================================

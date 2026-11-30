@@ -14,7 +14,7 @@ class TestHealth:
         data = resp.json()
         assert data["ok"] is True
         assert data["app"] == "社区居家养老管理平台"
-        assert data["modules"] == 18
+        assert data["modules"] == 19
 
     def test_overview_has_cards(self, client, seed_store):
         resp = client.get("/api/overview")
@@ -510,13 +510,13 @@ class TestRoleDashboards:
 class TestSeedDataIntegrity:
     """种子数据完整性测试。"""
 
-    def test_all_18_modules_exist(self, client, seed_store):
+    def test_all_19_modules_exist(self, client, seed_store):
         expected_modules = [
             "elder", "health_file", "care_plan", "home_visit",
             "meal_deliver", "house_clean", "medicine_rem", "rehab_train",
             "health_check", "emer_rescue", "volunteer", "activity_org",
             "device_mgr", "mental_care", "family_notify", "service_eval",
-            "agency_link", "fund_use"
+            "clean_follow", "agency_link", "fund_use"
         ]
         for mod in expected_modules:
             resp = client.get(f"/api/{mod}")

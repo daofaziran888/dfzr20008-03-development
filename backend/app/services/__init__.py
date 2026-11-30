@@ -18,6 +18,7 @@ from app.services.device_mgr import DeviceMgrService
 from app.services.mental_care import MentalCareService
 from app.services.family_notify import FamilyNotifyService
 from app.services.service_eval import ServiceEvalService
+from app.services.clean_follow import CleanFollowService
 from app.services.agency_link import AgencyLinkService
 from app.services.fund_use import FundUseService
 
@@ -38,6 +39,7 @@ SERVICES: dict[str, BaseModuleService] = {
     "mental_care": MentalCareService(),
     "family_notify": FamilyNotifyService(),
     "service_eval": ServiceEvalService(),
+    "clean_follow": CleanFollowService(),
     "agency_link": AgencyLinkService(),
     "fund_use": FundUseService(),
 }

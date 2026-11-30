@@ -530,6 +530,7 @@ def schedule_cleaning_from_care(care_plan_id: int, clean_items: str,
         "生效版本": "v1",
         "备注说明": f"来自照护计划 {care_plan_id}",
         "关联照护计划ID": care_plan_id,
+        "关联老人ID": cp.get("关联老人ID"),
     }
     rows.append(clean)
     return {"ok": True, "message": "已安排居家清洁", "clean_id": new_id, "entry": clean}
@@ -562,6 +563,7 @@ def rate_service(evaluator: str, service_type: str, service_id: int,
         "备注说明": f"评价 {service_type} {service_id}",
         "关联服务ID": service_id,
         "关联服务类型": service_type,
+        "关联老人ID": service.get("关联老人ID"),
     }
     rows.append(eval_entry)
 
@@ -589,6 +591,441 @@ def rate_clean_service(evaluator: str, clean_id: int,
                        score: int, feedback: str) -> dict[str, Any]:
     """对居家清洁进行评价。"""
     return rate_service(evaluator, "house_clean", clean_id, score, feedback)
+
+
+# ============================================================================
+# 链 8 扩展：居家清洁低分评价 → 清洁回访 → 清洁排班补做 → 投诉结清
+# ============================================================================
+
+LOW_SCORE_LINE = 3  # 评分低于 3 分视为低分（投诉）
+
+
+def _elder_of(elder_id: Any) -> dict[str, Any] | None:
+    return _find_by_id("elder", int(elder_id)) if elder_id else None
+
+
+def _open_follows_for_elder_item(elder_id: Any, clean_item: str) -> list[dict[str, Any]]:
+    """同一户、同一清洁项目仍在办的回访单（用于识别跨订单的重复投诉）。"""
+    item = str(clean_item or "").strip()
+    return [
+        f for f in store.rows("clean_follow")
+        if f.get("关联老人ID") == elder_id
+        and str(f.get("清洁项目", "")).strip() == item
+        and f.get("status") != "已办结"
+    ]
+
+
+def accept_clean_follow_from_eval(eval_id: int, operator: str) -> dict[str, Any]:
+    """受理一条居家清洁低分评价，生成清洁回访单。
+
+    规则：
+    - 仅居家清洁、评分低于 3 分的评价可受理；
+    - 每条低分评价只能归入一次有效回访（重复受理被拒绝）；
+    - 回访责任人固定为该户回访责任人（老人档案的负责人），其他人无法代受理结清；
+    - 原样留存评价快照与原清洁单编号，两张清洁单仍各自保留可查来源。
+    """
+    eval_entry = _find_by_id("service_eval", eval_id)
+    if not eval_entry:
+        return {"ok": False, "message": f"服务评价 {eval_id} 不存在"}
+
+    # 兼容两种来源写法：结构化「关联服务类型」或旧数据「服务项」中的 居家清洁/house_clean(n)
+    service_type = str(eval_entry.get("关联服务类型") or "")
+    service_item = str(eval_entry.get("服务项") or "")
+    is_clean = service_type == "house_clean" or service_item.startswith(
+        ("house_clean", "居家清洁"))
+    if not is_clean:
+        return {"ok": False, "message": "仅居家清洁评价可发起清洁回访"}
+
+    try:
+        score = int(str(eval_entry.get("评分", "0")))
+    except ValueError:
+        score = 0
+    if score >= LOW_SCORE_LINE:
+        return {"ok": False, "message": f"评分 {score} 分不属于低分评价，无需回访"}
+
+    # 每条低分评价只能有一次有效回访：一经归集（含已办结）不可重复受理
+    already = [
+        f for f in store.rows("clean_follow")
+        if f.get("来源类型") == "服务评价" and f.get("来源评价ID") == eval_id
+    ]
+    if already:
+        state = already[0].get("status")
+        if state == "已办结":
+            return {"ok": False, "message": "该低分评价的投诉已办结归档，不能重复受理"}
+        return {"ok": False, "message": "该低分评价已存在在办清洁回访单，不能重复受理"}
+
+    clean_id = eval_entry.get("关联服务ID")
+    if not clean_id and "(" in service_item and ")" in service_item:
+        inside = service_item[service_item.index("(") + 1:service_item.index(")")]
+        if inside.isdigit():
+            clean_id = int(inside)
+    clean = _find_by_id("house_clean", int(clean_id)) if clean_id else None
+    elder_id = eval_entry.get("关联老人ID") or (clean or {}).get("关联老人ID")
+    elder = _elder_of(elder_id)
+    if not elder:
+        return {"ok": False, "message": "评价未关联服务对象，无法确定回访责任人"}
+
+    owner = str(elder.get("负责人", "")).strip()
+    if not owner:
+        return {"ok": False, "message": "该户未配置回访责任人，无法受理"}
+    if str(operator or "").strip() and str(operator).strip() != owner:
+        return {
+            "ok": False,
+            "message": f"仅该户回访责任人「{owner}」可受理此投诉，当前操作人「{operator}」无权受理",
+        }
+
+    clean_item = str((clean or {}).get("清洁项目", "")).strip() or str(eval_entry.get("服务项", ""))
+    clean_code = str((clean or {}).get("登记编号", "")) or ""
+
+    # 同户同项目的在办回访：标记为重复投诉，但仍为本次评价独立建单（来源不同订单）
+    repeated = bool(_open_follows_for_elder_item(elder_id, clean_item))
+
+    rows = store.rows("clean_follow")
+    new_id = max((int(row.get("id", 0)) for row in rows), default=0) + 1
+    follow = {
+        "id": new_id,
+        "status": "待受理",
+        "pending": True,
+        "abnormal": True,
+        "登记编号": f"FOLL-{new_id:04d}",
+        "责任人": owner,
+        "回访状态": "待受理",
+        "关联老人ID": elder_id,
+        "关联老人姓名": elder.get("姓名", ""),
+        "清洁项目": clean_item,
+        "来源类型": "服务评价",
+        "来源评价ID": eval_id,
+        "原清洁单编号": clean_code,
+        # 原样快照：评价内容不随后续修改而丢失
+        "原评价评分": str(score),
+        "原评价建议": str(eval_entry.get("反馈建议", "")),
+        "补做单ID": None,
+        "转交备注": "",
+        "生效版本": "v1",
+        "备注说明": ("重复投诉：与该户另一张清洁单指向同一项目" if repeated
+                  else f"由低分评价 {eval_entry.get('登记编号', eval_id)} 受理"),
+    }
+    rows.append(follow)
+
+    # 评价侧回写归集标记，便于列表判断是否已受理
+    eval_entry["回访单ID"] = new_id
+    eval_entry["回访状态"] = "待受理"
+
+    return {
+        "ok": True,
+        "message": ("已受理重复投诉并生成清洁回访单" if repeated
+                    else "已受理低分评价并生成清洁回访单"),
+        "follow_id": new_id,
+        "follow_code": follow["登记编号"],
+        "repeated_complaint": repeated,
+        "owner": owner,
+        "entry": follow,
+    }
+
+
+def transfer_legacy_clean_to_follow(clean_code: str, operator: str) -> dict[str, Any]:
+    """旧低分建议：仅凭原清洁单编号转入回访，并原样查看原评价信息。
+
+    适用于没有正式 service_eval 记录、只在清洁单上留了低分建议的历史单。
+    """
+    code = str(clean_code or "").strip()
+    if not code:
+        return {"ok": False, "message": "请提供原清洁单编号"}
+
+    clean = next(
+        (r for r in store.rows("house_clean")
+         if str(r.get("登记编号", "")).strip() == code),
+        None,
+    )
+    if not clean:
+        return {"ok": False, "message": f"原清洁单 {code} 不存在"}
+
+    elder_id = clean.get("关联老人ID")
+    elder = _elder_of(elder_id)
+    if not elder:
+        return {"ok": False, "message": "清洁单未关联服务对象，无法确定回访责任人"}
+
+    owner = str(elder.get("负责人", "")).strip()
+    if str(operator or "").strip() and str(operator).strip() != owner:
+        return {
+            "ok": False,
+            "message": f"仅该户回访责任人「{owner}」可转入回访，当前操作人「{operator}」无权操作",
+        }
+
+    # 同一旧清洁单只允许一张在办回访
+    existed = [
+        f for f in store.rows("clean_follow")
+        if f.get("来源类型") == "旧清洁单"
+        and str(f.get("原清洁单编号", "")).strip() == code
+        and f.get("status") != "已办结"
+    ]
+    if existed:
+        return {"ok": False, "message": f"原清洁单 {code} 已存在在办回访单，不能重复转入"}
+
+    clean_item = str(clean.get("清洁项目", "")).strip()
+    repeated = bool(_open_follows_for_elder_item(elder_id, clean_item))
+
+    rows = store.rows("clean_follow")
+    new_id = max((int(row.get("id", 0)) for row in rows), default=0) + 1
+    follow = {
+        "id": new_id,
+        "status": "待受理",
+        "pending": True,
+        "abnormal": True,
+        "登记编号": f"FOLL-{new_id:04d}",
+        "责任人": owner,
+        "回访状态": "待受理",
+        "关联老人ID": elder_id,
+        "关联老人姓名": elder.get("姓名", ""),
+        "清洁项目": clean_item,
+        "来源类型": "旧清洁单",
+        "来源评价ID": None,
+        "原清洁单编号": code,
+        # 原样留存旧单上的低分建议（满意度/备注），无正式评分时给默认低分
+        "原评价评分": "2",
+        "原评价建议": str(clean.get("满意度", "") or clean.get("备注说明", "")
+                          or "旧低分建议（原单未记录具体反馈）"),
+        "补做单ID": None,
+        "转交备注": "",
+        "生效版本": "v1",
+        "备注说明": ("重复投诉：与该户另一张清洁单指向同一项目" if repeated
+                  else f"凭原清洁单编号 {code} 转入回访"),
+    }
+    rows.append(follow)
+    clean["回访单ID"] = new_id
+
+    return {
+        "ok": True,
+        "message": "已凭原清洁单编号转入清洁回访，原评价原样留存",
+        "follow_id": new_id,
+        "follow_code": follow["登记编号"],
+        "repeated_complaint": repeated,
+        "owner": owner,
+        "entry": follow,
+    }
+
+
+def view_follow_source(follow_id: int) -> dict[str, Any]:
+    """查看回访单的原始来源：原评价快照 + 原清洁单，均可回溯。"""
+    follow = _find_by_id("clean_follow", follow_id)
+    if not follow:
+        return {"ok": False, "message": f"清洁回访单 {follow_id} 不存在"}
+
+    source_eval = None
+    if follow.get("来源评价ID"):
+        source_eval = _find_by_id("service_eval", int(follow["来源评价ID"]))
+
+    source_clean = next(
+        (r for r in store.rows("house_clean")
+         if str(r.get("登记编号", "")).strip() == str(follow.get("原清洁单编号", ""))),
+        None,
+    )
+
+    return {
+        "ok": True,
+        "message": "已返回回访单原始来源",
+        "follow_id": follow_id,
+        "source_type": follow.get("来源类型"),
+        "original_eval": {
+            "评价编号": (source_eval or {}).get("登记编号"),
+            "评分": follow.get("原评价评分"),
+            "反馈建议": follow.get("原评价建议"),
+            "服务项": (source_eval or {}).get("服务项"),
+        },
+        "original_clean": source_clean,
+        "snapshot": {
+            "原清洁单编号": follow.get("原清洁单编号"),
+            "原评价评分": follow.get("原评价评分"),
+            "原评价建议": follow.get("原评价建议"),
+        },
+    }
+
+
+def schedule_rework_from_follow(follow_id: int, operator: str) -> dict[str, Any]:
+    """清洁排班依据清洁回访单核准备做项目与责任人，生成补做上门单。
+
+    同一未办结诉求重复提交时不生成重复上门单：若已存在未完工补做单，直接返回原单。
+    """
+    follow = _find_by_id("clean_follow", follow_id)
+    if not follow:
+        return {"ok": False, "message": f"清洁回访单 {follow_id} 不存在"}
+    if follow.get("status") == "已办结":
+        return {"ok": False, "message": "回访单已办结，不能再安排补做"}
+
+    owner = str(follow.get("责任人", "")).strip()
+    if str(operator or "").strip() and str(operator).strip() != owner:
+        return {
+            "ok": False,
+            "message": f"仅该户回访责任人「{owner}」可发起补做，当前操作人「{operator}」无权操作",
+        }
+
+    # 防重复上门单：该回访单已关联补做单且尚未完工 → 复用，不再新建
+    existing_id = follow.get("补做单ID")
+    if existing_id:
+        existing = _find_by_id("house_clean", int(existing_id))
+        if existing and existing.get("status") != "已确认":
+            return {
+                "ok": True,
+                "message": "该诉求已有未完工补做上门单，不重复生成",
+                "rework_id": int(existing_id),
+                "reused": True,
+                "entry": existing,
+            }
+
+    rows = store.rows("house_clean")
+    new_id = max((int(row.get("id", 0)) for row in rows), default=0) + 1
+    rework = {
+        "id": new_id,
+        "status": "草稿",
+        "pending": True,
+        "abnormal": False,
+        "清洁项目": str(follow.get("清洁项目", "")),
+        "服务时长": "2小时",
+        "清洁用品": "社区提供",
+        "满意度": "",
+        "登记编号": f"HOUS-{new_id:04d}",
+        "负责人": owner,
+        "生效版本": "v1",
+        "备注说明": f"清洁回访补做单，来源回访单 {follow.get('登记编号', follow_id)}",
+        "关联老人ID": follow.get("关联老人ID"),
+        "关联回访单ID": follow_id,
+        "补做标记": "回访补做",
+    }
+    rows.append(rework)
+
+    follow["补做单ID"] = new_id
+    follow["status"] = "补做中"
+    follow["回访状态"] = "补做中"
+    follow["pending"] = True
+
+    return {
+        "ok": True,
+        "message": "已依据回访单核准补做项目与责任人，生成补做上门单",
+        "rework_id": new_id,
+        "rework_code": rework["登记编号"],
+        "reused": False,
+        "owner": owner,
+        "entry": rework,
+    }
+
+
+def complete_rework(rework_id: int) -> dict[str, Any]:
+    """登记补做上门单完工（清洁排班完工登记），作为投诉结清的处理凭据。"""
+    rework = _find_by_id("house_clean", rework_id)
+    if not rework:
+        return {"ok": False, "message": f"清洁任务 {rework_id} 不存在"}
+    if rework.get("补做标记") != "回访补做":
+        return {"ok": False, "message": "该清洁单不是回访补做单，请走常规完工登记"}
+
+    rework["status"] = "已确认"
+    rework["pending"] = False
+    rework["完工凭据"] = f"补做完工 {rework.get('登记编号', rework_id)}"
+
+    follow_id = rework.get("关联回访单ID")
+    if follow_id:
+        follow = _find_by_id("clean_follow", int(follow_id))
+        if follow:
+            follow["回访状态"] = "待结清"
+            follow["备注说明"] = str(follow.get("备注说明", "")) + " | 补做已完工，待结清"
+
+    return {"ok": True, "message": "补做上门单已完工，凭据已留存", "rework_id": rework_id}
+
+
+def close_clean_follow(follow_id: int, operator: str) -> dict[str, Any]:
+    """结清投诉。
+
+    - 仅该户回访责任人可结清；
+    - 本轮仍有未结项目（补做单未完工）时结清失败，可转交下一班；
+    - 结清后评价被有效归集，原处理凭据保留。
+    """
+    follow = _find_by_id("clean_follow", follow_id)
+    if not follow:
+        return {"ok": False, "message": f"清洁回访单 {follow_id} 不存在"}
+    if follow.get("status") == "已办结":
+        return {"ok": False, "message": "回访单已办结，无需重复结清"}
+
+    owner = str(follow.get("责任人", "")).strip()
+    if str(operator or "").strip() != owner:
+        return {
+            "ok": False,
+            "message": f"仅该户回访责任人「{owner}」可结清投诉，当前操作人「{operator}」无权结清",
+        }
+
+    rework_id = follow.get("补做单ID")
+    if not rework_id:
+        return {
+            "ok": False,
+            "message": "尚未发起补做上门单，存在未结项目，结清失败；可转交下一班处理",
+            "can_handover": True,
+        }
+    rework = _find_by_id("house_clean", int(rework_id))
+    if not rework or rework.get("status") != "已确认":
+        return {
+            "ok": False,
+            "message": "补做上门单尚未完工，本轮仍有未结项目，结清失败；可转交下一班处理",
+            "can_handover": True,
+            "rework_id": int(rework_id),
+        }
+
+    follow["status"] = "已办结"
+    follow["回访状态"] = "已办结"
+    follow["pending"] = False
+    follow["abnormal"] = False
+    follow["结清凭据"] = f"结清凭据：责任人 {owner} 确认，补做单 {rework.get('登记编号', rework_id)} 已完工"
+    follow["备注说明"] = str(follow.get("备注说明", "")) + " | 投诉已结清"
+
+    # 回写来源评价的归集状态
+    eval_id = follow.get("来源评价ID")
+    if eval_id:
+        source_eval = _find_by_id("service_eval", int(eval_id))
+        if source_eval:
+            source_eval["回访状态"] = "已办结"
+            source_eval["pending"] = False
+
+    return {
+        "ok": True,
+        "message": "投诉已结清，处理凭据已保留",
+        "follow_id": follow_id,
+        "evidence": follow["结清凭据"],
+        "entry": follow,
+    }
+
+
+def handover_clean_follow(follow_id: int, next_owner: str, note: str) -> dict[str, Any]:
+    """结清失败后转交下一班：责任人变更、诉求保持在办，不丢失处理凭据。"""
+    follow = _find_by_id("clean_follow", follow_id)
+    if not follow:
+        return {"ok": False, "message": f"清洁回访单 {follow_id} 不存在"}
+    if follow.get("status") == "已办结":
+        return {"ok": False, "message": "回访单已办结，不能转交"}
+
+    new_owner = str(next_owner or "").strip()
+    if not new_owner:
+        return {"ok": False, "message": "请指定下一班责任人"}
+
+    previous = str(follow.get("责任人", "")).strip()
+    follow["责任人"] = new_owner
+    follow["status"] = "已转交"
+    follow["回访状态"] = "已转交"
+    follow["pending"] = True
+    follow["转交备注"] = f"{previous} → {new_owner}：{note or '结清失败，转交下一班'}"
+    follow["备注说明"] = str(follow.get("备注说明", "")) + f" | 已转交 {new_owner}"
+
+    # 补做单责任人同步给下一班，保持派工一致
+    rework_id = follow.get("补做单ID")
+    if rework_id:
+        rework = _find_by_id("house_clean", int(rework_id))
+        if rework:
+            rework["负责人"] = new_owner
+
+    return {
+        "ok": True,
+        "message": f"已转交给下一班责任人「{new_owner}」，诉求保持在办",
+        "follow_id": follow_id,
+        "previous_owner": previous,
+        "new_owner": new_owner,
+        "entry": follow,
+    }
 
 
 # ============================================================================

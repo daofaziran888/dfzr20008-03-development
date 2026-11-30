@@ -11,7 +11,7 @@
 .
 ├── frontend/                 Vue 3 + Vite + TypeScript 前端
 │   ├── src/views/WorkbenchView.vue|tsx  全部模块共享工作台
-│   ├── src/data/modules.ts              18个业务模块配置
+│   ├── src/data/modules.ts              19个业务模块配置
 │   ├── src/api/              统一请求封装
 │   └── vite.config.ts        dev server 配置（open: false）
 ├── backend/                  FastAPI（Python） 后端
@@ -66,6 +66,7 @@ npm run dev
 | 心理关怀 | `mental_care` | 关怀记录 | 对象、评估工具、主要情绪 |
 | 家属通知 | `family_notify` | 通知记录 | 通知事项、家属联系、通知方式 |
 | 服务评价 | `service_eval` | 评价记录 | 评价对象、服务项、评分 |
+| 清洁回访 | `clean_follow` | 清洁回访单 | 责任人、清洁项目、原清洁单编号、原评价评分/建议、补做单ID |
 | 机构对接 | `agency_link` | 对接记录 | 对接机构、对接事项、经办人员 |
 | 经费使用 | `fund_use` | 支出记录 | 支出项目、金额、支出日期 |
 
@@ -76,4 +77,19 @@ npm run dev
   `frontend/src/domain/<模块>.ts`，用于承载各模块的业务规则。
 - 列表接口统一返回 `{ items, total, page, size }`，动作接口统一返回 `{ ok, message }`。
 - 状态流转只允许在 `app/services` 里改，路由层不做业务判断。
+
+### 清洁回访链路
+
+居家清洁低分（评分 < 3）评价通过 `清洁回访` 模块受理，接口集中在
+`/api/business/clean-follow/*`：
+
+- `accept-eval`：低分评价受理为清洁回访单。每条低分评价只能归入一次有效回访；
+  仅该户回访责任人（老人档案的负责人）可受理，其他户同名项目互不影响。
+- `transfer-legacy`：只有旧低分建议时，凭原清洁单编号转入回访，原评价原样留存。
+- `{id}/source`：查看原评价快照与原清洁单，两张清洁单来源各自可查。
+- `{id}/rework`：清洁排班依据回访单核准备做项目与责任人，生成补做上门单；
+  同一未办结诉求重交只复用原单，不重复生成。
+- `rework/{rework_id}/complete`：补做完工登记，保留处理凭据。
+- `{id}/close`：责任人结清投诉；本轮仍有未结项目时结清失败。
+- `{id}/handover`：结清失败后转交下一班，诉求保持在办、凭据不丢失。
 
